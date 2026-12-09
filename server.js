@@ -1,58 +1,125 @@
+
 const express = require("express");
+const crypto = require("crypto");
 const cors = require("cors");
-const CryptoJS = require("crypto-js");
-const axios = require("axios");
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
 
-const MERCHANT_CODE = "123123";
-const SECRET_KEY = "0a4ff35fe65e4dffb9dcab5efed3ea57";
-
-const AG_API = "https://pre-api-area.agsoftgames.com";
-
-function makeSignature(data) {
-  const signText = JSON.stringify(data);
-  return CryptoJS.HmacSHA256(signText, SECRET_KEY).toString();
-}
+const PORT = process.env.PORT || 3000;
+const AG_API_DOMAIN = (process.env.AG_API_DOMAIN || "").replace(/\/+$/, "");
+const AG_MERCHANT_CODE = process.env.AG_MERCHANT_CODE;
+const AG_SECRET_KEY = process.env.AG_SECRET_KEY;
+const AG_CURRENCY_CODE = process.env.AG_CURRENCY_CODE;
 
 app.get("/", (req, res) => {
   res.send("AG API Server Running");
 });
 
-app.post("/launch", async (req, res) => {
+app.post("/api/launch", async (req, res) => {
   try {
+    if (
+      !AG_API_DOMAIN ||
+      !AG_MERCHANT_CODE ||
+      !AG_SECRET_KEY ||
+      !AG_CURRENCY_CODE
+    ) {
+      return res.status(500).json({
+        success: false,
+        message: "AG environment variables are missing"
+      });
+    }
+
+    const playerId = String(req.body.playerId || "").trim();
+
+    if (!playerId || playerId.length > 128) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid playerId is required"
+      });
+    }
+
+    const timestamp = String(Date.now());
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const contentProcessingType = "HmacSHA256";
+
     const body = {
-      merchantCode: MERCHANT_CODE,
-      playerId: req.body.playerId,
-      gameId: req.body.gameId,
-      timestamp: Date.now()
+      reqTraceId: crypto.randomUUID(),
+      gameCode: "FORTUNE_TIGER",
+      playerId,
+      currencyCode: AG_CURRENCY_CODE,
+      language: "en",
+      terminalType: "PHONE",
+      ipAddress: req.ip
     };
 
-    const signature = makeSignature(body);
+    const bodyText = JSON.stringify(body);
 
-    const response = await axios.post(
-      `${AG_API}/game/launch`,
-      body,
+    const rawSignature =
+      AG_MERCHANT_CODE +
+      timestamp +
+      nonce +
+      contentProcessingType +
+      bodyText;
+
+    const sign = crypto
+      .createHmac("sha256", AG_SECRET_KEY)
+      .update(rawSignature, "utf8")
+      .digest("hex");
+
+    const response = await fetch(
+      `${AG_API_DOMAIN}/game/v5/game/url`,
       {
+        method: "POST",
         headers: {
-          "Signature": signature
-        }
+          "Content-Type": "application/json",
+          "X-MERCHANT-CODE": AG_MERCHANT_CODE,
+          "X-TIMESTAMP": timestamp,
+          "X-NONCE": nonce,
+          "X-SIGN": sign,
+          "X-CONTENT-PROCESSING-TYPE": contentProcessingType
+        },
+        body: bodyText
       }
     );
 
-    res.json(response.data);
+    const result = await response.json();
 
+    if (!response.ok || result.success !== true) {
+      console.error("AG launch failed:", result.code || "API error");
+
+      return res.status(502).json({
+        success: false,
+        message: "AG game launch failed",
+        code: result.code || null
+      });
+    }
+
+    const gameUrl = result.data?.gameUrl;
+
+    if (!gameUrl) {
+      return res.status(502).json({
+        success: false,
+        message: "AG did not return a game URL"
+      });
+    }
+
+    res.json({
+      success: true,
+      gameUrl
+    });
   } catch (error) {
+    console.error("Launch error:", error.message);
+
     res.status(500).json({
-      error: "API Error",
-      message: error.message
+      success: false,
+      message: "Unable to launch game"
     });
   }
 });
 
-app.listen(3000, () => {
-  console.log("Server running on port 3000");
+app.listen(PORT, () => {
+  console.log(`AG API listening on port ${PORT}`);
 });
