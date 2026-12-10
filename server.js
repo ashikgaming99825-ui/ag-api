@@ -10,24 +10,36 @@ app.use(cors());
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const AG_API_DOMAIN = (process.env.AG_API_DOMAIN || "").replace(/\/+$/, "");
+
+const AG_API_DOMAIN = (
+  process.env.AG_API_DOMAIN || ""
+).replace(/\/+$/, "");
+
 const AG_MERCHANT_CODE = process.env.AG_MERCHANT_CODE;
 const AG_SECRET_KEY = process.env.AG_SECRET_KEY;
 const AG_CURRENCY_CODE = process.env.AG_CURRENCY_CODE;
 
+// Server health check
 app.get("/", (req, res) => {
   res.send("AG API Server Running");
 });
 
-// Common AG API request and signature
+// Common function for signed AG API requests
 async function callAG(endpoint, body) {
-  if (!AG_API_DOMAIN || !AG_MERCHANT_CODE || !AG_SECRET_KEY) {
-    throw new Error("AG environment variables are missing");
+  if (
+    !AG_API_DOMAIN ||
+    !AG_MERCHANT_CODE ||
+    !AG_SECRET_KEY
+  ) {
+    throw new Error(
+      "AG environment variables are missing"
+    );
   }
 
   const timestamp = String(Date.now());
   const nonce = crypto.randomBytes(16).toString("hex");
   const contentProcessingType = "HmacSHA256";
+
   const bodyText = JSON.stringify(body);
 
   const rawSignature =
@@ -52,29 +64,47 @@ async function callAG(endpoint, body) {
         "X-TIMESTAMP": timestamp,
         "X-NONCE": nonce,
         "X-SIGN": sign,
-        "X-CONTENT-PROCESSING-TYPE": contentProcessingType
+        "X-CONTENT-PROCESSING-TYPE":
+          contentProcessingType
       },
-      body: bodyText
+      body: bodyText,
+      signal: AbortSignal.timeout(20000)
     }
   );
 
-  const result = await response.json();
+  const responseText = await response.text();
+
+  let result;
+
+  try {
+    result = JSON.parse(responseText);
+  } catch {
+    throw new Error(
+      `AG returned non-JSON response (HTTP ${response.status})`
+    );
+  }
 
   if (!response.ok || result.success !== true) {
-    const error = new Error("AG API request failed");
+    const error = new Error(
+      "AG API request failed"
+    );
+
     error.code = result.code || null;
+    error.agMessage =
+      result.msg || result.message || null;
+
     throw error;
   }
 
   return result;
 }
 
-// 1. Get game categories
+// 1. Get categories
 app.get("/api/categories", async (req, res) => {
   try {
     const body = {
       reqTraceId: crypto.randomUUID(),
-      lang: "bn"
+      lang: "en"
     };
 
     if (AG_CURRENCY_CODE) {
@@ -86,15 +116,19 @@ app.get("/api/categories", async (req, res) => {
       body
     );
 
-    res.json({
+    return res.json({
       success: true,
       data: result.data
     });
   } catch (error) {
-    console.error("Categories error:", error.message);
-console.error("Network details:", error.cause?.code, error.cause?.message);
+    console.error(
+      "Categories error:",
+      error.code || "",
+      error.agMessage || "",
+      error.message
+    );
 
-    res.status(502).json({
+    return res.status(502).json({
       success: false,
       message: "Unable to load game categories",
       code: error.code || null
@@ -102,14 +136,16 @@ console.error("Network details:", error.cause?.code, error.cause?.message);
   }
 });
 
-// 2. Get games by category
+// 2. Get games for a category
 app.get("/api/games", async (req, res) => {
   try {
     const categoryCode = String(
       req.query.categoryCode || ""
     ).trim();
 
-    const pageIndex = Number(req.query.pageIndex || 1);
+    const pageIndex = Number(
+      req.query.pageIndex || 1
+    );
 
     if (
       !categoryCode ||
@@ -119,14 +155,15 @@ app.get("/api/games", async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: "Valid categoryCode and pageIndex required"
+        message:
+          "Valid categoryCode and pageIndex required"
       });
     }
 
     const body = {
       reqTraceId: crypto.randomUUID(),
       categoryCode,
-      lang: "bn",
+      lang: "en",
       pageIndex
     };
 
@@ -139,14 +176,19 @@ app.get("/api/games", async (req, res) => {
       body
     );
 
-    res.json({
+    return res.json({
       success: true,
       data: result.data
     });
   } catch (error) {
-    console.error("Games error:", error.code || error.message);
+    console.error(
+      "Games error:",
+      error.code || "",
+      error.agMessage || "",
+      error.message
+    );
 
-    res.status(502).json({
+    return res.status(502).json({
       success: false,
       message: "Unable to load games",
       code: error.code || null
@@ -154,7 +196,7 @@ app.get("/api/games", async (req, res) => {
   }
 });
 
-// 3. Launch selected game
+// 3. Launch a selected game
 app.post("/api/launch", async (req, res) => {
   try {
     if (!AG_CURRENCY_CODE) {
@@ -165,11 +207,11 @@ app.post("/api/launch", async (req, res) => {
     }
 
     const playerId = String(
-      req.body.playerId || ""
+      req.body?.playerId || ""
     ).trim();
 
     const gameCode = String(
-      req.body.gameCode || ""
+      req.body?.gameCode || ""
     ).trim();
 
     if (!playerId || playerId.length > 128) {
@@ -194,7 +236,7 @@ app.post("/api/launch", async (req, res) => {
       gameCode,
       playerId,
       currencyCode: AG_CURRENCY_CODE,
-      language: "bn",
+      language: "en",
       terminalType: "PHONE",
       ipAddress: req.ip
     };
@@ -213,14 +255,19 @@ app.post("/api/launch", async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       gameUrl
     });
   } catch (error) {
-    console.error("Launch error:", error.code || error.message);
+    console.error(
+      "Launch error:",
+      error.code || "",
+      error.agMessage || "",
+      error.message
+    );
 
-    res.status(502).json({
+    return res.status(502).json({
       success: false,
       message: "Unable to launch game",
       code: error.code || null
