@@ -7,7 +7,7 @@ const app = express();
 
 app.set("trust proxy", 1);
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "100kb" }));
 
 const PORT = process.env.PORT || 3000;
 
@@ -21,10 +21,10 @@ const AG_CURRENCY_CODE = process.env.AG_CURRENCY_CODE;
 
 // Server health check
 app.get("/", (req, res) => {
-  res.send("AG API Server Running");
+  res.status(200).send("AG API Server Running");
 });
 
-// Common function for signed AG API requests
+// Common signed AG API request
 async function callAG(endpoint, body) {
   if (
     !AG_API_DOMAIN ||
@@ -39,7 +39,6 @@ async function callAG(endpoint, body) {
   const timestamp = String(Date.now());
   const nonce = crypto.randomBytes(16).toString("hex");
   const contentProcessingType = "HmacSHA256";
-
   const bodyText = JSON.stringify(body);
 
   const rawSignature =
@@ -54,23 +53,37 @@ async function callAG(endpoint, body) {
     .update(rawSignature, "utf8")
     .digest("hex");
 
-  const response = await fetch(
-    `${AG_API_DOMAIN}${endpoint}`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-MERCHANT-CODE": AG_MERCHANT_CODE,
-        "X-TIMESTAMP": timestamp,
-        "X-NONCE": nonce,
-        "X-SIGN": sign,
-        "X-CONTENT-PROCESSING-TYPE":
-          contentProcessingType
-      },
-      body: bodyText,
-      signal: AbortSignal.timeout(20000)
-    }
-  );
+  let response;
+
+  try {
+    response = await fetch(
+      `${AG_API_DOMAIN}${endpoint}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-MERCHANT-CODE": AG_MERCHANT_CODE,
+          "X-TIMESTAMP": timestamp,
+          "X-NONCE": nonce,
+          "X-SIGN": sign,
+          "X-CONTENT-PROCESSING-TYPE":
+            contentProcessingType
+        },
+        body: bodyText,
+        signal: AbortSignal.timeout(20000)
+      }
+    );
+  } catch (error) {
+    console.error(
+      "AG NETWORK ERROR:",
+      error.name,
+      error.message
+    );
+
+    throw new Error(
+      `AG network request failed: ${error.message}`
+    );
+  }
 
   const responseText = await response.text();
 
@@ -79,16 +92,29 @@ async function callAG(endpoint, body) {
   try {
     result = JSON.parse(responseText);
   } catch {
+    console.error(
+      "AG NON-JSON RESPONSE:",
+      response.status,
+      responseText.slice(0, 1000)
+    );
+
     throw new Error(
-      `AG returned non-JSON response (HTTP ${response.status})`
+      `AG returned non-JSON response, HTTP ${response.status}`
     );
   }
 
   if (!response.ok || result.success !== true) {
-    const error = new Error(
-      "AG API request failed"
+    console.error(
+      "AG RESPONSE STATUS:",
+      response.status
     );
 
+    console.error(
+      "AG RESPONSE BODY:",
+      JSON.stringify(result).slice(0, 2000)
+    );
+
+    const error = new Error("AG API request failed");
     error.code = result.code || null;
     error.agMessage =
       result.msg || result.message || null;
@@ -99,7 +125,7 @@ async function callAG(endpoint, body) {
   return result;
 }
 
-// 1. Get categories
+// 1. Get game categories
 app.get("/api/categories", async (req, res) => {
   try {
     const body = {
@@ -136,7 +162,7 @@ app.get("/api/categories", async (req, res) => {
   }
 });
 
-// 2. Get games for a category
+// 2. Get games by category
 app.get("/api/games", async (req, res) => {
   try {
     const categoryCode = String(
@@ -196,7 +222,7 @@ app.get("/api/games", async (req, res) => {
   }
 });
 
-// 3. Launch a selected game
+// 3. Launch a game
 app.post("/api/launch", async (req, res) => {
   try {
     if (!AG_CURRENCY_CODE) {
@@ -249,6 +275,11 @@ app.post("/api/launch", async (req, res) => {
     const gameUrl = result.data?.gameUrl;
 
     if (!gameUrl) {
+      console.error(
+        "AG launch response missing gameUrl:",
+        JSON.stringify(result).slice(0, 1000)
+      );
+
       return res.status(502).json({
         success: false,
         message: "AG did not return a game URL"
@@ -275,6 +306,19 @@ app.post("/api/launch", async (req, res) => {
   }
 });
 
+// Handle invalid JSON
+app.use((error, req, res, next) => {
+  if (error instanceof SyntaxError && error.status === 400) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid JSON request"
+    });
+  }
+
+  return next(error);
+});
+
+// Start server
 app.listen(PORT, () => {
   console.log(`AG API listening on port ${PORT}`);
 });
