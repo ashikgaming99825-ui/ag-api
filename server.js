@@ -91,7 +91,8 @@ app.get("/api/categories", async (req, res) => {
       data: result.data
     });
   } catch (error) {
-    console.error("Categories error:", error.code || error.message);
+    console.error("Categories error:", error.message);
+console.error("Network details:", error.cause?.code, error.cause?.message);
 
     res.status(502).json({
       success: false,
