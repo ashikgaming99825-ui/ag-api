@@ -6,6 +6,7 @@ const cors = require("cors");
 const app = express();
 
 app.set("trust proxy", 1);
+
 app.use(cors());
 app.use(express.json({ limit: "100kb" }));
 
@@ -19,10 +20,31 @@ const AG_MERCHANT_CODE = process.env.AG_MERCHANT_CODE;
 const AG_SECRET_KEY = process.env.AG_SECRET_KEY;
 const AG_CURRENCY_CODE = process.env.AG_CURRENCY_CODE;
 
-// Server health check
+const REQUEST_TIMEOUT_MS = 20000;
+
+// Health check
 app.get("/", (req, res) => {
-  res.status(200).send("AG API Server Running");
+  res.status(200).json({
+    success: true,
+    message: "AG API Server Running",
+    configured: {
+      domain: Boolean(AG_API_DOMAIN),
+      merchantCode: Boolean(AG_MERCHANT_CODE),
+      secretKey: Boolean(AG_SECRET_KEY),
+      currencyCode: Boolean(AG_CURRENCY_CODE)
+    }
+  });
 });
+
+// AG API error handler
+function getSafeError(error) {
+  return {
+    message: error.message || "Unknown error",
+    code: error.code || null,
+    agMessage: error.agMessage || null,
+    httpStatus: error.httpStatus || null
+  };
+}
 
 // Common signed AG API request
 async function callAG(endpoint, body) {
@@ -31,9 +53,11 @@ async function callAG(endpoint, body) {
     !AG_MERCHANT_CODE ||
     !AG_SECRET_KEY
   ) {
-    throw new Error(
+    const error = new Error(
       "AG environment variables are missing"
     );
+    error.code = "CONFIG_ERROR";
+    throw error;
   }
 
   const timestamp = String(Date.now());
@@ -70,19 +94,21 @@ async function callAG(endpoint, body) {
             contentProcessingType
         },
         body: bodyText,
-        signal: AbortSignal.timeout(20000)
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
       }
     );
   } catch (error) {
-    console.error(
-      "AG NETWORK ERROR:",
-      error.name,
-      error.message
-    );
+    console.error("AG NETWORK ERROR:", {
+      endpoint,
+      name: error.name,
+      message: error.message
+    });
 
-    throw new Error(
-      `AG network request failed: ${error.message}`
+    const networkError = new Error(
+      "AG network request failed"
     );
+    networkError.code = "NETWORK_ERROR";
+    throw networkError;
   }
 
   const responseText = await response.text();
@@ -92,38 +118,42 @@ async function callAG(endpoint, body) {
   try {
     result = JSON.parse(responseText);
   } catch {
-    console.error(
-      "AG NON-JSON RESPONSE:",
-      response.status,
-      responseText.slice(0, 1000)
-    );
+    console.error("AG NON-JSON RESPONSE:", {
+      endpoint,
+      httpStatus: response.status,
+      responsePreview: responseText.slice(0, 300)
+    });
 
-    throw new Error(
-      `AG returned non-JSON response, HTTP ${response.status}`
+    const parseError = new Error(
+      "AG returned a non-JSON response"
     );
+    parseError.code = "INVALID_RESPONSE";
+    parseError.httpStatus = response.status;
+    throw parseError;
   }
 
-  console.log("AG RESPONSE STATUS:", response.status);
-  console.log(
-    "AG RESPONSE CODE:",
-    result.code || "No code"
-  );
+  console.log("AG API RESULT:", {
+    endpoint,
+    httpStatus: response.status,
+    code: result.code || null
+  });
 
-  // AG API uses code C10000 for success.
-  // Do not check result.success === true.
   if (
     !response.ok ||
     String(result.code) !== "C10000"
   ) {
-    console.error(
-      "AG RESPONSE BODY:",
-      JSON.stringify(result).slice(0, 2000)
-    );
-
     const error = new Error("AG API request failed");
-    error.code = result.code || null;
+    error.code = result.code || "AG_API_ERROR";
+    error.httpStatus = response.status;
     error.agMessage =
       result.msg || result.message || null;
+
+    console.error("AG API ERROR:", {
+      endpoint,
+      httpStatus: response.status,
+      code: error.code,
+      message: error.agMessage
+    });
 
     throw error;
   }
@@ -131,7 +161,23 @@ async function callAG(endpoint, body) {
   return result;
 }
 
-// 1. Get game categories
+// Standard error response
+function sendAGError(res, error, operation) {
+  const safeError = getSafeError(error);
+
+  console.error(`${operation} ERROR:`, safeError);
+
+  return res.status(502).json({
+    success: false,
+    message:
+      operation === "Launch"
+        ? "Unable to launch game"
+        : `Unable to ${operation.toLowerCase()}`,
+    code: safeError.code
+  });
+}
+
+// 1. Game categories
 app.get("/api/categories", async (req, res) => {
   try {
     const body = {
@@ -153,22 +199,11 @@ app.get("/api/categories", async (req, res) => {
       data: result.data
     });
   } catch (error) {
-    console.error(
-      "Categories error:",
-      error.code || "",
-      error.agMessage || "",
-      error.message
-    );
-
-    return res.status(502).json({
-      success: false,
-      message: "Unable to load game categories",
-      code: error.code || null
-    });
+    return sendAGError(res, error, "Categories");
   }
 });
 
-// 2. Get games by category
+// 2. Games by category
 app.get("/api/games", async (req, res) => {
   try {
     const categoryCode = String(
@@ -213,18 +248,7 @@ app.get("/api/games", async (req, res) => {
       data: result.data
     });
   } catch (error) {
-    console.error(
-      "Games error:",
-      error.code || "",
-      error.agMessage || "",
-      error.message
-    );
-
-    return res.status(502).json({
-      success: false,
-      message: "Unable to load games",
-      code: error.code || null
-    });
+    return sendAGError(res, error, "Games");
   }
 });
 
@@ -273,6 +297,12 @@ app.post("/api/launch", async (req, res) => {
       ipAddress: req.ip
     };
 
+    console.log("AG LAUNCH REQUEST:", {
+      gameCode,
+      currencyCode: AG_CURRENCY_CODE,
+      terminalType: body.terminalType
+    });
+
     const result = await callAG(
       "/game/v5/game/url",
       body
@@ -280,15 +310,38 @@ app.post("/api/launch", async (req, res) => {
 
     const gameUrl = result.data?.gameUrl;
 
-    if (!gameUrl) {
-      console.error(
-        "AG launch response missing gameUrl:",
-        JSON.stringify(result).slice(0, 1000)
-      );
+    if (
+      typeof gameUrl !== "string" ||
+      !gameUrl.trim()
+    ) {
+      console.error("AG LAUNCH URL MISSING:", {
+        code: result.code,
+        dataKeys: result.data
+          ? Object.keys(result.data)
+          : []
+      });
 
       return res.status(502).json({
         success: false,
         message: "AG did not return a game URL"
+      });
+    }
+
+    let parsedUrl;
+
+    try {
+      parsedUrl = new URL(gameUrl);
+    } catch {
+      return res.status(502).json({
+        success: false,
+        message: "AG returned an invalid game URL"
+      });
+    }
+
+    if (parsedUrl.protocol !== "https:") {
+      return res.status(502).json({
+        success: false,
+        message: "AG returned an unsupported game URL"
       });
     }
 
@@ -297,26 +350,16 @@ app.post("/api/launch", async (req, res) => {
       gameUrl
     });
   } catch (error) {
-    console.error(
-      "Launch error:",
-      error.code || "",
-      error.agMessage || "",
-      error.message
-    );
-
-    return res.status(502).json({
-      success: false,
-      message: "Unable to launch game",
-      code: error.code || null
-    });
+    return sendAGError(res, error, "Launch");
   }
 });
 
-// Handle invalid JSON
+// Invalid JSON handler
 app.use((error, req, res, next) => {
   if (
     error instanceof SyntaxError &&
-    error.status === 400
+    error.status === 400 &&
+    "body" in error
   ) {
     return res.status(400).json({
       success: false,
@@ -324,7 +367,7 @@ app.use((error, req, res, next) => {
     });
   }
 
-  console.error("Server error:", error.message);
+  console.error("SERVER ERROR:", error.message);
 
   return res.status(500).json({
     success: false,
