@@ -103,12 +103,18 @@ async function callAG(endpoint, body) {
     );
   }
 
-  if (!response.ok || result.success !== true) {
-    console.error(
-      "AG RESPONSE STATUS:",
-      response.status
-    );
+  console.log("AG RESPONSE STATUS:", response.status);
+  console.log(
+    "AG RESPONSE CODE:",
+    result.code || "No code"
+  );
 
+  // AG API uses code C10000 for success.
+  // Do not check result.success === true.
+  if (
+    !response.ok ||
+    String(result.code) !== "C10000"
+  ) {
     console.error(
       "AG RESPONSE BODY:",
       JSON.stringify(result).slice(0, 2000)
@@ -142,7 +148,7 @@ app.get("/api/categories", async (req, res) => {
       body
     );
 
-    return res.json({
+    return res.status(200).json({
       success: true,
       data: result.data
     });
@@ -202,7 +208,7 @@ app.get("/api/games", async (req, res) => {
       body
     );
 
-    return res.json({
+    return res.status(200).json({
       success: true,
       data: result.data
     });
@@ -286,7 +292,7 @@ app.post("/api/launch", async (req, res) => {
       });
     }
 
-    return res.json({
+    return res.status(200).json({
       success: true,
       gameUrl
     });
@@ -308,14 +314,22 @@ app.post("/api/launch", async (req, res) => {
 
 // Handle invalid JSON
 app.use((error, req, res, next) => {
-  if (error instanceof SyntaxError && error.status === 400) {
+  if (
+    error instanceof SyntaxError &&
+    error.status === 400
+  ) {
     return res.status(400).json({
       success: false,
       message: "Invalid JSON request"
     });
   }
 
-  return next(error);
+  console.error("Server error:", error.message);
+
+  return res.status(500).json({
+    success: false,
+    message: "Internal server error"
+  });
 });
 
 // Start server
