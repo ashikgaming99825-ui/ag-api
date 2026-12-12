@@ -2,380 +2,481 @@
 const express = require("express");
 const crypto = require("crypto");
 const cors = require("cors");
+const admin = require("firebase-admin");
 
 const app = express();
 
-app.set("trust proxy", 1);
-
 app.use(cors());
-app.use(express.json({ limit: "100kb" }));
+app.use(express.json({ limit: "1mb" }));
 
 const PORT = process.env.PORT || 3000;
 
-const AG_API_DOMAIN = (
-  process.env.AG_API_DOMAIN || ""
-).replace(/\/+$/, "");
+let db = null;
+let firebaseReady = false;
 
-const AG_MERCHANT_CODE = process.env.AG_MERCHANT_CODE;
-const AG_SECRET_KEY = process.env.AG_SECRET_KEY;
-const AG_CURRENCY_CODE = process.env.AG_CURRENCY_CODE;
+// Firebase Admin: service account JSON comes from Render Environment.
+try {
+  const serviceAccountText =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 
-const REQUEST_TIMEOUT_MS = 20000;
+  if (serviceAccountText) {
+    const serviceAccount = JSON.parse(serviceAccountText);
+
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+      });
+    }
+
+    db = admin.firestore();
+    firebaseReady = true;
+    console.log("Firebase Admin initialized");
+  } else {
+    console.warn("FIREBASE_SERVICE_ACCOUNT_JSON is not configured");
+  }
+} catch (error) {
+  console.error("Firebase initialization failed:", error.message);
+}
+
+const AG_API_DOMAIN = (process.env.AG_API_DOMAIN || "").replace(/\/+$/, "");
+const AG_MERCHANT_CODE = process.env.AG_MERCHANT_CODE || "";
+const AG_SECRET_KEY = process.env.AG_SECRET_KEY || "";
+const AG_CURRENCY_CODE = process.env.AG_CURRENCY_CODE || "BDT";
+
+function agConfigured() {
+  return Boolean(
+    AG_API_DOMAIN &&
+    AG_MERCHANT_CODE &&
+    AG_SECRET_KEY
+  );
+}
+
+async function callAG(endpoint, body) {
+  if (!agConfigured()) {
+    throw new Error("AG API environment variables are missing");
+  }
+
+  const timestamp = Date.now().toString();
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const contentType = "HmacSHA256";
+  const bodyText = JSON.stringify(body);
+
+  const signText =
+    AG_MERCHANT_CODE +
+    timestamp +
+    nonce +
+    contentType +
+    bodyText;
+
+  const sign = crypto
+    .createHmac("sha256", AG_SECRET_KEY)
+    .update(signText)
+    .digest("hex");
+
+  const response = await fetch(
+    `${AG_API_DOMAIN}${endpoint}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-MERCHANT-CODE": AG_MERCHANT_CODE,
+        "X-TIMESTAMP": timestamp,
+        "X-NONCE": nonce,
+        "X-SIGN": sign,
+        "X-CONTENT-PROCESSING-TYPE": contentType,
+      },
+      body: bodyText,
+      signal: AbortSignal.timeout(25000),
+    }
+  );
+
+  const text = await response.text();
+  let result;
+
+  try {
+    result = JSON.parse(text);
+  } catch {
+    throw new Error(
+      `AG API returned non-JSON response (HTTP ${response.status})`
+    );
+  }
+
+  if (!response.ok) {
+    throw new Error(`AG API HTTP ${response.status}`);
+  }
+
+  if (String(result.code) !== "C10000") {
+    const message =
+      result.message || result.msg || "AG API request failed";
+    throw new Error(`${result.code || "AG_ERROR"}: ${message}`);
+  }
+
+  return result;
+}
+
+// Verify Firebase ID token and active admin permission.
+async function requireAdmin(req, res, next) {
+  try {
+    if (!firebaseReady || !db) {
+      return res.status(503).json({
+        success: false,
+        message: "Firebase Admin is not configured",
+      });
+    }
+
+    const authHeader = req.headers.authorization || "";
+    const match = authHeader.match(/^Bearer (.+)$/i);
+
+    if (!match) {
+      return res.status(401).json({
+        success: false,
+        message: "Firebase login required",
+      });
+    }
+
+    const decoded = await admin.auth().verifyIdToken(match[1]);
+    const adminDoc = await db.collection("admins").doc(decoded.uid).get();
+
+    if (!adminDoc.exists || adminDoc.data().active !== true) {
+      return res.status(403).json({
+        success: false,
+        message: "Admin permission denied",
+      });
+    }
+
+    req.adminUid = decoded.uid;
+    next();
+  } catch (error) {
+    console.error("Admin authentication failed:", error.message);
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or expired login. Sign in again.",
+    });
+  }
+}
 
 // Health check
 app.get("/", (req, res) => {
-  res.status(200).json({
+  res.json({
     success: true,
     message: "AG API Server Running",
     configured: {
       domain: Boolean(AG_API_DOMAIN),
       merchantCode: Boolean(AG_MERCHANT_CODE),
       secretKey: Boolean(AG_SECRET_KEY),
-      currencyCode: Boolean(AG_CURRENCY_CODE)
-    }
+      currencyCode: Boolean(AG_CURRENCY_CODE),
+      firebaseAdmin: firebaseReady,
+    },
   });
 });
 
-// AG API error handler
-function getSafeError(error) {
-  return {
-    message: error.message || "Unknown error",
-    code: error.code || null,
-    agMessage: error.agMessage || null,
-    httpStatus: error.httpStatus || null
-  };
-}
-
-// Common signed AG API request
-async function callAG(endpoint, body) {
-  if (
-    !AG_API_DOMAIN ||
-    !AG_MERCHANT_CODE ||
-    !AG_SECRET_KEY
-  ) {
-    const error = new Error(
-      "AG environment variables are missing"
-    );
-    error.code = "CONFIG_ERROR";
-    throw error;
-  }
-
-  const timestamp = String(Date.now());
-  const nonce = crypto.randomBytes(16).toString("hex");
-  const contentProcessingType = "HmacSHA256";
-  const bodyText = JSON.stringify(body);
-
-  const rawSignature =
-    AG_MERCHANT_CODE +
-    timestamp +
-    nonce +
-    contentProcessingType +
-    bodyText;
-
-  const sign = crypto
-    .createHmac("sha256", AG_SECRET_KEY)
-    .update(rawSignature, "utf8")
-    .digest("hex");
-
-  let response;
-
-  try {
-    response = await fetch(
-      `${AG_API_DOMAIN}${endpoint}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-MERCHANT-CODE": AG_MERCHANT_CODE,
-          "X-TIMESTAMP": timestamp,
-          "X-NONCE": nonce,
-          "X-SIGN": sign,
-          "X-CONTENT-PROCESSING-TYPE":
-            contentProcessingType
-        },
-        body: bodyText,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-      }
-    );
-  } catch (error) {
-    console.error("AG NETWORK ERROR:", {
-      endpoint,
-      name: error.name,
-      message: error.message
-    });
-
-    const networkError = new Error(
-      "AG network request failed"
-    );
-    networkError.code = "NETWORK_ERROR";
-    throw networkError;
-  }
-
-  const responseText = await response.text();
-
-  let result;
-
-  try {
-    result = JSON.parse(responseText);
-  } catch {
-    console.error("AG NON-JSON RESPONSE:", {
-      endpoint,
-      httpStatus: response.status,
-      responsePreview: responseText.slice(0, 300)
-    });
-
-    const parseError = new Error(
-      "AG returned a non-JSON response"
-    );
-    parseError.code = "INVALID_RESPONSE";
-    parseError.httpStatus = response.status;
-    throw parseError;
-  }
-
-  console.log("AG API RESULT:", {
-    endpoint,
-    httpStatus: response.status,
-    code: result.code || null
-  });
-
-  if (
-    !response.ok ||
-    String(result.code) !== "C10000"
-  ) {
-    const error = new Error("AG API request failed");
-    error.code = result.code || "AG_API_ERROR";
-    error.httpStatus = response.status;
-    error.agMessage =
-      result.msg || result.message || null;
-
-    console.error("AG API ERROR:", {
-      endpoint,
-      httpStatus: response.status,
-      code: error.code,
-      message: error.agMessage
-    });
-
-    throw error;
-  }
-
-  return result;
-}
-
-// Standard error response
-function sendAGError(res, error, operation) {
-  const safeError = getSafeError(error);
-
-  console.error(`${operation} ERROR:`, safeError);
-
-  return res.status(502).json({
-    success: false,
-    message:
-      operation === "Launch"
-        ? "Unable to launch game"
-        : `Unable to ${operation.toLowerCase()}`,
-    code: safeError.code
-  });
-}
-
-// 1. Game categories
+// Categories
 app.get("/api/categories", async (req, res) => {
   try {
     const body = {
       reqTraceId: crypto.randomUUID(),
-      lang: "en"
+      lang: String(req.query.lang || "en"),
     };
 
     if (AG_CURRENCY_CODE) {
       body.currencyCode = AG_CURRENCY_CODE;
     }
 
-    const result = await callAG(
-      "/game/v5/categories",
-      body
-    );
-
-    return res.status(200).json({
-      success: true,
-      data: result.data
-    });
+    const result = await callAG("/game/v5/categories", body);
+    res.json(result);
   } catch (error) {
-    return sendAGError(res, error, "Categories");
+    console.error("Categories error:", error.message);
+    res.status(502).json({
+      success: false,
+      message: error.message,
+    });
   }
 });
 
-// 2. Games by category
+// Games list
 app.get("/api/games", async (req, res) => {
   try {
-    const categoryCode = String(
-      req.query.categoryCode || ""
-    ).trim();
+    const body = {
+      categoryCode: String(req.query.categoryCode || ""),
+      pageIndex: Number(req.query.pageIndex || 1),
+      lang: String(req.query.lang || "en"),
+    };
 
-    const pageIndex = Number(
-      req.query.pageIndex || 1
-    );
-
-    if (
-      !categoryCode ||
-      !/^[A-Za-z0-9_-]{1,80}$/.test(categoryCode) ||
-      !Number.isInteger(pageIndex) ||
-      pageIndex < 1
-    ) {
+    if (!body.categoryCode) {
       return res.status(400).json({
         success: false,
-        message:
-          "Valid categoryCode and pageIndex required"
+        message: "categoryCode is required",
       });
     }
 
-    const body = {
-      reqTraceId: crypto.randomUUID(),
-      categoryCode,
-      lang: "en",
-      pageIndex
-    };
-
-    if (AG_CURRENCY_CODE) {
-      body.currencyCode = AG_CURRENCY_CODE;
-    }
-
-    const result = await callAG(
-      "/game/v5/games",
-      body
-    );
-
-    return res.status(200).json({
-      success: true,
-      data: result.data
-    });
+    const result = await callAG("/game/v5/games", body);
+    res.json(result);
   } catch (error) {
-    return sendAGError(res, error, "Games");
+    console.error("Games error:", error.message);
+    res.status(502).json({
+      success: false,
+      message: error.message,
+    });
   }
 });
 
-// 3. Launch a game
+// Launch a game
 app.post("/api/launch", async (req, res) => {
   try {
-    if (!AG_CURRENCY_CODE) {
-      return res.status(500).json({
-        success: false,
-        message: "AG_CURRENCY_CODE is missing"
-      });
-    }
+    const gameCode = String(req.body.gameCode || "").trim();
+    const playerId = String(req.body.playerId || "").trim();
 
-    const playerId = String(
-      req.body?.playerId || ""
-    ).trim();
-
-    const gameCode = String(
-      req.body?.gameCode || ""
-    ).trim();
-
-    if (!playerId || playerId.length > 128) {
+    if (!gameCode || !playerId) {
       return res.status(400).json({
         success: false,
-        message: "Valid playerId is required"
-      });
-    }
-
-    if (
-      !gameCode ||
-      !/^[A-Za-z0-9_-]{1,100}$/.test(gameCode)
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid gameCode is required"
+        message: "gameCode and playerId are required",
       });
     }
 
     const body = {
-      reqTraceId: crypto.randomUUID(),
       gameCode,
       playerId,
-      currencyCode: AG_CURRENCY_CODE,
-      language: "en",
+      currencyCode: String(
+        req.body.currencyCode || AG_CURRENCY_CODE
+      ),
+      language: String(req.body.language || "en"),
       terminalType: "PHONE",
-      ipAddress: req.ip
+      ipAddress: String(
+        req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+        req.socket.remoteAddress ||
+        ""
+      ),
     };
 
-    console.log("AG LAUNCH REQUEST:", {
-      gameCode,
-      currencyCode: AG_CURRENCY_CODE,
-      terminalType: body.terminalType
-    });
-
-    const result = await callAG(
-      "/game/v5/game/url",
-      body
-    );
-
-    const gameUrl = result.data?.gameUrl;
-
-    if (
-      typeof gameUrl !== "string" ||
-      !gameUrl.trim()
-    ) {
-      console.error("AG LAUNCH URL MISSING:", {
-        code: result.code,
-        dataKeys: result.data
-          ? Object.keys(result.data)
-          : []
-      });
-
-      return res.status(502).json({
-        success: false,
-        message: "AG did not return a game URL"
-      });
+    if (req.body.phone) {
+      body.phone = String(req.body.phone);
     }
 
-    let parsedUrl;
-
-    try {
-      parsedUrl = new URL(gameUrl);
-    } catch {
-      return res.status(502).json({
-        success: false,
-        message: "AG returned an invalid game URL"
-      });
-    }
-
-    if (parsedUrl.protocol !== "https:") {
-      return res.status(502).json({
-        success: false,
-        message: "AG returned an unsupported game URL"
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      gameUrl
-    });
+    const result = await callAG("/game/v5/game/url", body);
+    res.json(result);
   } catch (error) {
-    return sendAGError(res, error, "Launch");
-  }
-});
-
-// Invalid JSON handler
-app.use((error, req, res, next) => {
-  if (
-    error instanceof SyntaxError &&
-    error.status === 400 &&
-    "body" in error
-  ) {
-    return res.status(400).json({
+    console.error("Launch error:", error.message);
+    res.status(502).json({
       success: false,
-      message: "Invalid JSON request"
+      message: error.message,
     });
   }
-
-  console.error("SERVER ERROR:", error.message);
-
-  return res.status(500).json({
-    success: false,
-    message: "Internal server error"
-  });
 });
 
-// Start server
+// Admin: list pending deposit requests
+app.get(
+  "/api/admin/deposit-requests",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const snapshot = await db
+        .collection("depositRequests")
+        .where("status", "==", "pending")
+        .limit(100)
+        .get();
+
+      const requests = snapshot.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      }));
+
+      res.json({ success: true, requests });
+    } catch (error) {
+      console.error("Deposit list error:", error.message);
+      res.status(500).json({
+        success: false,
+        message: "Could not load deposit requests",
+      });
+    }
+  }
+);
+
+// Admin: approve a virtual-points request exactly once
+app.post(
+  "/api/admin/deposit-requests/:id/approve",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const requestId = req.params.id;
+      const referenceCode = String(
+        req.body.referenceCode || ""
+      ).trim();
+
+      if (referenceCode.length < 4 || referenceCode.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "A valid reference code is required",
+        });
+      }
+
+      const requestRef = db.collection("depositRequests").doc(requestId);
+      const referenceHash = crypto
+        .createHash("sha256")
+        .update(referenceCode.toLowerCase())
+        .digest("hex");
+      const lockRef = db.collection("depositReferenceLocks").doc(referenceHash);
+
+      await db.runTransaction(async (transaction) => {
+        const requestDoc = await transaction.get(requestRef);
+
+        if (!requestDoc.exists) {
+          throw new Error("REQUEST_NOT_FOUND");
+        }
+
+        const request = requestDoc.data();
+
+        if (request.status !== "pending") {
+          throw new Error("REQUEST_NOT_PENDING");
+        }
+
+        if (request.type !== "virtual_points") {
+          throw new Error("INVALID_REQUEST_TYPE");
+        }
+
+        if (
+          typeof request.uid !== "string" ||
+          !request.uid ||
+          !Number.isSafeInteger(request.amount) ||
+          request.amount < 100 ||
+          request.amount > 30000
+        ) {
+          throw new Error("INVALID_REQUEST_DATA");
+        }
+
+        if (request.referenceCode !== referenceCode) {
+          throw new Error("REFERENCE_MISMATCH");
+        }
+
+        const lockDoc = await transaction.get(lockRef);
+
+        if (lockDoc.exists) {
+          throw new Error("REFERENCE_ALREADY_USED");
+        }
+
+        const userRef = db.collection("users").doc(request.uid);
+        const userDoc = await transaction.get(userRef);
+
+        if (!userDoc.exists) {
+          throw new Error("USER_NOT_FOUND");
+        }
+
+        const currentPoints = Number(userDoc.data().points || 0);
+
+        if (
+          !Number.isSafeInteger(currentPoints) ||
+          currentPoints < 0 ||
+          currentPoints + request.amount > Number.MAX_SAFE_INTEGER
+        ) {
+          throw new Error("INVALID_USER_POINTS");
+        }
+
+        transaction.update(userRef, {
+          points: currentPoints + request.amount,
+        });
+
+        transaction.create(lockRef, {
+          requestId,
+          usedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        transaction.update(requestRef, {
+          status: "approved",
+          creditedPoints: request.amount,
+          approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+          approvedBy: req.adminUid,
+        });
+      });
+
+      res.json({
+        success: true,
+        message: "Virtual points credited successfully",
+      });
+    } catch (error) {
+      const knownErrors = {
+        REQUEST_NOT_FOUND: [404, "Request not found"],
+        REQUEST_NOT_PENDING: [409, "Request has already been processed"],
+        INVALID_REQUEST_TYPE: [400, "Invalid request type"],
+        INVALID_REQUEST_DATA: [400, "Invalid request data"],
+        REFERENCE_MISMATCH: [400, "Reference code does not match"],
+        REFERENCE_ALREADY_USED: [409, "Reference code already used"],
+        USER_NOT_FOUND: [404, "User account not found"],
+        INVALID_USER_POINTS: [400, "User points value is invalid"],
+      };
+
+      const known = knownErrors[error.message];
+
+      if (known) {
+        return res.status(known[0]).json({
+          success: false,
+          message: known[1],
+        });
+      }
+
+      console.error("Approve error:", error.message);
+      res.status(500).json({
+        success: false,
+        message: "Could not approve request",
+      });
+    }
+  }
+);
+
+// Admin: reject a pending request
+app.post(
+  "/api/admin/deposit-requests/:id/reject",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const requestRef = db
+        .collection("depositRequests")
+        .doc(req.params.id);
+
+      await db.runTransaction(async (transaction) => {
+        const requestDoc = await transaction.get(requestRef);
+
+        if (!requestDoc.exists) {
+          throw new Error("REQUEST_NOT_FOUND");
+        }
+
+        if (requestDoc.data().status !== "pending") {
+          throw new Error("REQUEST_NOT_PENDING");
+        }
+
+        transaction.update(requestRef, {
+          status: "rejected",
+          rejectedAt: admin.firestore.FieldValue.serverTimestamp(),
+          rejectedBy: req.adminUid,
+        });
+      });
+
+      res.json({
+        success: true,
+        message: "Request rejected",
+      });
+    } catch (error) {
+      if (error.message === "REQUEST_NOT_FOUND") {
+        return res.status(404).json({
+          success: false,
+          message: "Request not found",
+        });
+      }
+
+      if (error.message === "REQUEST_NOT_PENDING") {
+        return res.status(409).json({
+          success: false,
+          message: "Request has already been processed",
+        });
+      }
+
+      console.error("Reject error:", error.message);
+      res.status(500).json({
+        success: false,
+        message: "Could not reject request",
+      });
+    }
+  }
+);
+
 app.listen(PORT, () => {
-  console.log(`AG API listening on port ${PORT}`);
+  console.log(`AG API server listening on port ${PORT}`);
 });
